@@ -39,6 +39,7 @@
 
 #define INVALID_OPCODE              0x00    /**< Invalid op code identifier. */
 #define SOC_MAX_WRITE_SIZE          1024    /**< Maximum write size allowed for a single call to \ref sd_flash_write as specified in the SoC API. */
+#define SD_CMD_MAX_TRIES            10      /**< Calliope: attempts of a flash operation the SoftDevice reports as not scheduled (NRF_EVT_FLASH_OPERATION_ERROR) before giving up. */
 
 
 /**
@@ -89,6 +90,7 @@ typedef struct
 static cmd_queue_t             m_cmd_queue;                             /**< Flash operation request queue. */
 static pstorage_module_table_t m_app_table[PSTORAGE_MAX_APPLICATIONS];  /**< Registered application information table. */
 static pstorage_size_t         m_next_app_instance;                     /**< Points to the application module instance that can be allocated next */
+static uint8_t                 m_flash_op_tries;                        /**< Calliope: attempts of the current flash operation that the SoftDevice could not schedule. */
 static pstorage_size_t         m_round_val;                             /**< Round value for multiple round operations. For erase operations, the round value will contain current round counter which is identical to number of pages erased. For store operations, the round value contains current round of operation * SOC_MAX_WRITE_SIZE to ensure each store to the SoC Flash API is within the SoC limit. */
 
 /**
@@ -285,6 +287,7 @@ void pstorage_sys_event_handler(uint32_t sys_evt)
             case NRF_EVT_FLASH_OPERATION_SUCCESS:
             {
                 p_cmd = &m_cmd_queue.cmd[m_cmd_queue.rp];
+                m_flash_op_tries = 0;
                 m_round_val++;
             
                 bool command_finished = ((m_round_val * SOC_MAX_WRITE_SIZE) >= p_cmd->size);
@@ -317,7 +320,24 @@ void pstorage_sys_event_handler(uint32_t sys_evt)
             break;
                 
             case NRF_EVT_FLASH_OPERATION_ERROR:
-                app_notify(NRF_ERROR_TIMEOUT, &m_cmd_queue.cmd[m_cmd_queue.rp]);
+                // Calliope: the SoftDevice could not fit the operation between radio events and
+                // did not start it. This happens while a central keeps the link busy, e.g. right
+                // after the erase for START_DFU. Retry the same page/chunk, as the non-raw
+                // pstorage.c does, instead of failing at once: the bootloader treats a failed
+                // flash operation as fatal and resets, which drops the DFU link.
+                if (++m_flash_op_tries < SD_CMD_MAX_TRIES)
+                {
+                    retval = cmd_process();
+                    if ((retval != NRF_SUCCESS) && (retval != NRF_ERROR_BUSY))
+                    {
+                        app_notify(retval, &m_cmd_queue.cmd[m_cmd_queue.rp]);
+                    }
+                }
+                else
+                {
+                    m_flash_op_tries = 0;
+                    app_notify(NRF_ERROR_TIMEOUT, &m_cmd_queue.cmd[m_cmd_queue.rp]);
+                }
                 break;
             
             default:
